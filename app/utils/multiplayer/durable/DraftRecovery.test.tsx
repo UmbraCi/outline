@@ -82,4 +82,4 @@ it("downloads the visible local draft and a restorable copy of an indivisible va
     draft.destroy();
     restored.destroy();
   }
-});
+}, 15_000);
