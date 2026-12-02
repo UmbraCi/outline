@@ -1,3 +1,5 @@
+import * as Y from "yjs";
+import { readYDocContent } from "@shared/collaboration/readYDocContent";
 import ExtensionManager from "@shared/editor/lib/ExtensionManager";
 import { richExtensions, withComments } from "@shared/editor/nodes";
 import type { ProsemirrorData } from "@shared/types";
@@ -53,6 +55,24 @@ const isStaticNode = (node: ProsemirrorData) => {
 };
 
 export class ProsemirrorHelper {
+  /**
+   * Exports a collaborative draft without changing it.
+   *
+   * @param doc the active collaborative draft.
+   * @returns the draft as Markdown.
+   */
+  static yDocToMarkdown(doc: Y.Doc): string {
+    const snapshot = new Y.Doc();
+    try {
+      Y.applyUpdate(snapshot, Y.encodeStateAsUpdate(doc));
+      return this.toMarkdown({
+        data: readYDocContent(snapshot, schema).toJSON(),
+      });
+    } finally {
+      snapshot.destroy();
+    }
+  }
+
   /**
    * Returns the ProseMirror node for the data when every node and mark in it
    * can be rendered by the schema serializer alone, otherwise undefined.

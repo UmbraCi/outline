@@ -9,9 +9,9 @@ import { commentingEnabled } from "@server/middlewares/feature";
 import { rateLimiter } from "@server/middlewares/rateLimiter";
 import { transaction } from "@server/middlewares/transaction";
 import validate from "@server/middlewares/validate";
-import { ValidationError } from "@server/errors";
+import { anchorDocumentComment } from "@server/collaboration/journal/anchorDocumentComment";
+import { assertRequestProjectionBudget } from "@server/collaboration/journal/requestProjection";
 import { Document, Comment, Collection, Reaction, Emoji } from "@server/models";
-import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import { ProsemirrorHelper } from "@server/models/helpers/ProsemirrorHelper";
 import { TextHelper } from "@server/models/helpers/TextHelper";
 import { authorize } from "@server/policies";
@@ -67,63 +67,37 @@ router.post(
     const commentId = id || uuidv4();
 
     if (anchored) {
+      await assertRequestProjectionBudget(document.id, transaction);
       // Acquire the row lock on the document directly when anchoring so a
       // concurrent inline comment can't overwrite our state update.
       await Document.unscoped().findOne({
-        where: { id: documentId },
+        where: { id: document.id },
         attributes: ["id"],
         transaction,
         lock: transaction.LOCK.NO_KEY_UPDATE,
       });
 
-      document = await Document.findByPk(documentId, {
+      document = await Document.findByPk(document.id, {
         userId: user.id,
         transaction,
-        includeState: true,
-        includeContent: true,
+        includeContent: false,
       });
       authorize(user, "comment", document);
 
-      const docState = DocumentHelper.toState(document);
-
-      const updated = anchorText
-        ? ProsemirrorHelper.applyCommentMarkByText({
-            docState,
-            anchorText,
-            commentId,
-            userId: user.id,
-            prefix: anchorPrefix,
-            suffix: anchorSuffix,
-          })
-        : anchorNodeId
-          ? ProsemirrorHelper.applyCommentMarkByNode({
-              docState,
-              anchorNodeId,
-              commentId,
-              userId: user.id,
-            })
-          : null;
-
-      if (!updated) {
-        throw ValidationError(
-          "Could not anchor comment to the provided location in the document"
-        );
-      }
-
-      // Save with hooks enabled so the AfterUpdate hook notifies the
-      // collaboration server, but silently so the document is not marked
-      // as updated by adding a comment.
-      await document.update(
-        { state: updated.state, content: updated.content },
-        { ...toHookContext(ctx), transaction, silent: true }
-      );
+      await anchorDocumentComment(ctx, document.id, {
+        commentId,
+        anchorText,
+        anchorNodeId,
+        anchorPrefix,
+        anchorSuffix,
+      });
     }
 
     const comment = await Comment.createWithCtx(ctx, {
       id: commentId,
       data,
       createdById: user.id,
-      documentId,
+      documentId: document.id,
       parentCommentId,
     });
 

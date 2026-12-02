@@ -6,6 +6,11 @@ import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import { TextHelper } from "@server/models/helpers/TextHelper";
 import type { Context } from "@server/types";
 
+import {
+  prepareDocumentContentWrite,
+  stageDocumentContentWrite,
+} from "@server/collaboration/journal/documentContentWrite";
+
 type Props = {
   /** The existing document */
   document: Document;
@@ -77,6 +82,17 @@ export default async function documentUpdater(
   const cId = collectionId || document.collectionId;
   const previousOwnerIds = document.ownerIds ?? [];
 
+  const writingBody = text !== undefined || document.changed("state");
+  const replacement =
+    text === undefined
+      ? undefined
+      : await TextHelper.replaceImagesWithAttachments(ctx, text, user, {
+          base64Only: true,
+        });
+  const baseline = writingBody
+    ? await prepareDocumentContentWrite(document, transaction, { lastRevision })
+    : null;
+
   if (ownerIds) {
     await document.setOwnerIds(ctx, ownerIds);
   }
@@ -96,12 +112,10 @@ export default async function documentUpdater(
       ...preferences,
     };
   }
-  if (text !== undefined) {
+  if (replacement !== undefined) {
     document = DocumentHelper.applyMarkdownToDocument(
       document,
-      await TextHelper.replaceImagesWithAttachments(ctx, text, user, {
-        base64Only: true,
-      }),
+      replacement,
       editMode,
       findText,
       user.id
@@ -112,7 +126,7 @@ export default async function documentUpdater(
   // lock before writing. The wait is already bounded by the transaction's
   // lock_timeout. When lastRevision is provided it becomes part of the
   // predicate, so a document modified since that revision matches no row.
-  if (transaction) {
+  if (transaction && !writingBody) {
     const locked = await Document.unscoped().findOne({
       attributes: ["id", "stateGeneration"],
       where: {
@@ -126,16 +140,6 @@ export default async function documentUpdater(
 
     if (!locked && lastRevision !== undefined) {
       throw DocumentConflictError();
-    }
-
-    // The text was applied to state read before the lock, which must not be
-    // saved over state of a later generation.
-    if (
-      locked &&
-      text !== undefined &&
-      locked.stateGeneration !== document.stateGeneration
-    ) {
-      throw DocumentConflictError("Document was modified during the update");
     }
   }
 
@@ -151,6 +155,10 @@ export default async function documentUpdater(
       await document.saveWithCtx(ctx, { silent: true });
     }
     return document;
+  }
+
+  if (writingBody) {
+    await stageDocumentContentWrite(document, baseline, user.id, transaction);
   }
 
   const changed = document.changed();

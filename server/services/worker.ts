@@ -202,6 +202,10 @@ export default async function init() {
       Logger.fatal("Error starting taskQueue", err);
     });
 
+  const { startJournalProjection } =
+    await import("@server/collaboration/journal/projectJournal");
+  startJournalProjection();
+
   HealthMonitor.start(globalEventQueue());
   HealthMonitor.start(processorEventQueue());
   HealthMonitor.start(taskQueue());

@@ -19,6 +19,12 @@ import {
 import { TextHelper } from "@shared/utils/TextHelper";
 import { DeprecationValidation, DocumentValidation } from "@shared/validations";
 import { APIUpdateExtension } from "@server/collaboration/APIUpdateExtension";
+import {
+  appendLockedUpdate,
+  claimJournal,
+  lockJournal,
+  readJournal,
+} from "@server/collaboration/journal/journal";
 import { createContext } from "@server/context";
 import { parser } from "@server/editor";
 import type { Group, User } from "@server/models";
@@ -6321,6 +6327,64 @@ describe("#documents.restore", () => {
     const body = await res.json();
     expect(res.status).toEqual(200);
     expect(body.data.data).toEqual(previous);
+  });
+
+  it("restores a revision with committed collaboration updates pending", async () => {
+    const user = await buildUser();
+    const document = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      content: parser.parse("original").toJSON(),
+    });
+    const state = DocumentHelper.toState(document);
+    await document.update({ state }, { hooks: false, silent: true });
+    const revision = await Revision.createFromDocument(
+      createContext({ user }),
+      document
+    );
+    const live = new Y.Doc();
+    Y.applyUpdate(live, state);
+    const paragraph = live.getXmlFragment("default").get(0);
+    if (!(paragraph instanceof Y.XmlElement)) {
+      throw new Error("Expected a paragraph");
+    }
+    const text = paragraph.get(0);
+    if (!(text instanceof Y.XmlText)) {
+      throw new Error("Expected text");
+    }
+    text.insert(text.length, " pending");
+    await sequelize.transaction(async (transaction) => {
+      await lockJournal(document.id, transaction);
+      await claimJournal(document.id, transaction);
+      await appendLockedUpdate(
+        {
+          id: document.id,
+          generation: document.stateGeneration,
+          bytes: Y.encodeStateAsUpdate(
+            live,
+            Y.encodeStateVectorFromUpdate(state)
+          ),
+          actorId: user.id,
+          editorVersion: null,
+        },
+        transaction
+      );
+    });
+    live.destroy();
+
+    const response = await server.post("/api/documents.restore", user, {
+      body: { id: document.id, revisionId: revision.id },
+    });
+    expect(response.status).toBe(200);
+    const reloaded = await Document.findByPk(document.id, {
+      includeState: true,
+      rejectOnEmpty: true,
+    });
+    expect(DocumentHelper.toPlainText(reloaded)).toContain("original");
+    expect(DocumentHelper.toPlainText(reloaded)).not.toContain("pending");
+    const cut = await readJournal(document.id, "-1");
+    expect(cut.head).toBe("2");
+    expect(cut.checkpoint).toBe(cut.head);
   });
 
   it("should restore the collaborative state to a previous version", async () => {

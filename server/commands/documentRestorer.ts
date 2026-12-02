@@ -1,7 +1,10 @@
 import { traceFunction } from "@server/logging/tracing";
 import { ParamRequiredError, ValidationError } from "@server/errors";
-import { Transaction } from "sequelize";
-import { Collection, Document, Revision } from "@server/models";
+import {
+  prepareDocumentContentWrite,
+  stageDocumentContentWrite,
+} from "@server/collaboration/journal/documentContentWrite";
+import { Collection, type Document, Revision } from "@server/models";
 import { authorize } from "@server/policies";
 import type { Context } from "@server/types";
 
@@ -47,19 +50,11 @@ async function documentRestorer(
     });
     authorize(document, "restore", revision);
 
-    // read the state under a row lock, so the collaboration server cannot
-    // create it from the pre-restore content before this commits
-    const { state } = await Document.unscoped().findOne({
-      attributes: ["id", "state"],
-      where: { id: document.id },
-      transaction,
-      lock: Transaction.LOCK.NO_KEY_UPDATE,
-      paranoid: false,
-      rejectOnEmpty: true,
+    const baseline = await prepareDocumentContentWrite(document, transaction, {
+      allowGenerationChange: true,
     });
-    document.state = state;
-
     await document.restoreFromRevision(revision);
+    await stageDocumentContentWrite(document, baseline, user.id, transaction);
     await document.saveWithCtx(ctx, undefined, { name: "restore" });
     return document;
   }

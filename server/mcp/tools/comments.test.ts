@@ -1,6 +1,15 @@
+import * as Y from "yjs";
 import { CommentingAccess, Scope, TeamPreference } from "@shared/types";
 import type { ProsemirrorData } from "@shared/types";
+import {
+  appendLockedUpdate,
+  claimJournal,
+  lockJournal,
+  readJournal,
+} from "@server/collaboration/journal/journal";
 import { Comment } from "@server/models";
+import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
+import { sequelize } from "@server/storage/database";
 import {
   buildCollection,
   buildComment,
@@ -283,6 +292,58 @@ describe("create_comment", () => {
 
     const comment = await Comment.findByPk(data.id, { rejectOnEmpty: true });
     expect(comment.documentId).toEqual(document.id);
+  });
+
+  it("anchors a comment to a committed edit before projection", async () => {
+    const { user, accessToken } = await buildOAuthUser();
+    const document = await buildDocument({
+      teamId: user.teamId,
+      userId: user.id,
+      text: "Some text",
+    });
+    const state = DocumentHelper.toState(document);
+    await document.update({ state }, { hooks: false, silent: true });
+    const live = new Y.Doc();
+    Y.applyUpdate(live, state);
+    const paragraph = live.getXmlFragment("default").get(0);
+    if (!(paragraph instanceof Y.XmlElement)) {
+      throw new Error("Expected a paragraph");
+    }
+    const text = paragraph.get(0);
+    if (!(text instanceof Y.XmlText)) {
+      throw new Error("Expected text");
+    }
+    text.insert(text.length, " pending anchor");
+    await sequelize.transaction(async (transaction) => {
+      await lockJournal(document.id, transaction);
+      await claimJournal(document.id, transaction);
+      await appendLockedUpdate(
+        {
+          id: document.id,
+          generation: document.stateGeneration,
+          bytes: Y.encodeStateAsUpdate(
+            live,
+            Y.encodeStateVectorFromUpdate(state)
+          ),
+          actorId: user.id,
+          editorVersion: null,
+        },
+        transaction
+      );
+    });
+    live.destroy();
+
+    const response = await callMcpTool(server, accessToken, "create_comment", {
+      documentId: document.urlId,
+      text: "An inline comment",
+      anchorText: "pending anchor",
+    });
+    expect(response?.result?.isError).toBeUndefined();
+    const data = JSON.parse(response?.result?.content?.[0]?.text ?? "{}");
+    expect(data.documentId).toBe(document.id);
+    const cut = await readJournal(document.id, "-1");
+    expect(cut.head).toBe("2");
+    expect(cut.checkpoint).toBe(cut.head);
   });
 
   it("creates a reply to an existing comment", async () => {

@@ -108,6 +108,17 @@ describe("RedisAdapter unavailable timeout", () => {
     expect(Logger.fatal).not.toHaveBeenCalled();
   });
 
+  it("keeps the process running when an optional Redis connection stays unavailable", () => {
+    const fatal = vi.spyOn(Logger, "fatal");
+    client.disconnect();
+    client = new Redis(env.REDIS_URL, { exitOnUnavailable: false });
+    client.status = "reconnecting";
+    client.emit("reconnecting");
+    vi.advanceTimersByTime(env.REDIS_UNAVAILABLE_TIMEOUT);
+
+    expect(fatal).not.toHaveBeenCalled();
+  });
+
   it("does not exit after the connection is closed", () => {
     client.status = "reconnecting";
     client.emit("reconnecting");

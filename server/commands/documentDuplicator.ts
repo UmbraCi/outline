@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Op } from "sequelize";
+import { readDocumentForCopy } from "@server/collaboration/journal/requestProjection";
 import { Collection, Document } from "@server/models";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import type { DocumentReference } from "@server/models/helpers/ProsemirrorHelper";
@@ -215,8 +216,10 @@ async function duplicateRoots(
         ? item.original
         : await Document.findByPk(item.original.id, {
             transaction: ctx.transaction,
+            includeContent: false,
             rejectOnEmpty: true,
           });
+    const content = await readDocumentForCopy(original.id, ctx.transaction);
 
     const duplicated = await documentCreator(ctx, {
       id: item.id,
@@ -230,9 +233,7 @@ async function duplicateRoots(
       preferences: original.preferences,
       title: item.title,
       content: ProsemirrorHelper.replaceDocumentReferences(
-        ProsemirrorHelper.removeMarks(DocumentHelper.toProsemirror(original), [
-          "comment",
-        ]),
+        ProsemirrorHelper.removeMarks(content, ["comment"]),
         references
       ),
       sourceMetadata: {

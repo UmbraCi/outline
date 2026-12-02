@@ -1,12 +1,11 @@
 import { v4 as uuidv4 } from "uuid";
 import { z } from "zod";
-import { Transaction } from "sequelize";
 import { sequelize } from "@server/storage/database";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { CommentStatusFilter } from "@shared/types";
 import { commentParser } from "@server/editor";
-import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
-import { ProsemirrorHelper } from "@server/models/helpers/ProsemirrorHelper";
+import { anchorDocumentComment } from "@server/collaboration/journal/anchorDocumentComment";
+import { assertRequestProjectionBudget } from "@server/collaboration/journal/requestProjection";
 import { Comment, Collection, Document } from "@server/models";
 import { authorize } from "@server/policies";
 import { presentComment } from "@server/presenters";
@@ -19,7 +18,6 @@ import {
   optionalString,
   withTracing,
 } from "../util";
-import { ValidationError } from "@server/errors";
 
 /**
  * Presents a comment with a markdown rendering of its content so that
@@ -208,49 +206,20 @@ export function commentTools(server: McpServer, scopes: string[]) {
               ctx.transaction = transaction;
               ctx.transaction = transaction;
 
-              let document = await Document.findByPk(documentId, {
+              const document = await Document.findByPk(documentId, {
                 userId: user.id,
                 transaction,
+                includeContent: false,
               });
               authorize(user, "comment", document);
 
               if (anchorText) {
-                // Acquire the row lock on the document directly when
-                // anchoring so a concurrent comment-mark application can't
-                // overwrite our state update.
-                await Document.unscoped().findOne({
-                  where: { id: document.id },
-                  attributes: ["id"],
-                  transaction,
-                  lock: Transaction.LOCK.NO_KEY_UPDATE,
-                });
-
-                // Reload under the lock, with the state needed for the mark.
-                document = await Document.findByPk(document.id, {
-                  userId: user.id,
-                  includeState: true,
-                  transaction,
-                  rejectOnEmpty: true,
-                });
-
-                const updated = ProsemirrorHelper.applyCommentMarkByText({
-                  docState: DocumentHelper.toState(document),
+                await assertRequestProjectionBudget(document.id, transaction);
+                await anchorDocumentComment(ctx, document.id, {
                   anchorText,
                   commentId,
-                  userId: user.id,
-                  prefix: anchorPrefix,
-                  suffix: anchorSuffix,
-                });
-
-                if (!updated) {
-                  throw ValidationError(
-                    "Could not anchor comment to the provided text in the document"
-                  );
-                }
-
-                await document.updateWithCtx(ctx, {
-                  state: updated.state,
-                  content: updated.content,
+                  anchorPrefix,
+                  anchorSuffix,
                 });
               }
 

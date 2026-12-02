@@ -1,13 +1,13 @@
 import type { IncomingMessage } from "node:http";
 import type http from "node:http";
 import type { Duplex } from "node:stream";
-import { Redis } from "@hocuspocus/extension-redis";
 import { Throttle } from "@hocuspocus/extension-throttle";
 import { Server } from "@hocuspocus/server";
 import type Koa from "koa";
 import WebSocket from "ws";
 import { DocumentValidation } from "@shared/validations";
-import { APIUpdateExtension } from "@server/collaboration/APIUpdateExtension";
+import { JournalAwarenessRedis } from "@server/collaboration/journal/JournalAwarenessRedis";
+import { JournalCollaborationExtension } from "@server/collaboration/journal/JournalCollaborationExtension";
 import { ConnectionLimitExtension } from "@server/collaboration/ConnectionLimitExtension";
 import { SessionExtension } from "@server/collaboration/SessionExtension";
 import { ViewsExtension } from "@server/collaboration/ViewsExtension";
@@ -21,7 +21,6 @@ import AwarenessIdentityExtension from "../collaboration/AwarenessIdentityExtens
 import { EditorVersionExtension } from "../collaboration/EditorVersionExtension";
 import LoggerExtension from "../collaboration/LoggerExtension";
 import MetricsExtension from "../collaboration/MetricsExtension";
-import PersistenceExtension from "../collaboration/PersistenceExtension";
 
 export default function init(
   app: Koa,
@@ -43,6 +42,8 @@ export default function init(
     Logger.error("WebSocket server error", error);
   });
 
+  const journal = new JournalCollaborationExtension();
+
   const hocuspocus = Server.configure({
     debounce: 3000,
     timeout: 30000,
@@ -50,7 +51,7 @@ export default function init(
     extensions: [
       ...(env.REDIS_COLLABORATION_URL
         ? [
-            new Redis({
+            new JournalAwarenessRedis({
               redis: RedisAdapter.collaborationClient,
             }),
           ]
@@ -65,9 +66,8 @@ export default function init(
       new EditorVersionExtension(),
       new AuthenticationExtension(),
       new AwarenessIdentityExtension(),
-      new PersistenceExtension(),
+      journal,
       new SessionExtension(),
-      new APIUpdateExtension(),
       new ViewsExtension(),
       new LoggerExtension(),
       new MetricsExtension(),

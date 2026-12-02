@@ -79,6 +79,27 @@ describe("AuthenticationExtension", () => {
 
   afterEach(() => extension.onDestroy({} as onDestroyPayload));
 
+  it("starts without waiting for an unavailable collaboration subscriber", async () => {
+    let release = () => {};
+    const pending = new Promise<number>((resolve) => {
+      release = () => resolve(1);
+    });
+    const subscribe = vi
+      .spyOn(RedisAdapter.collaborationSubscriber, "subscribe")
+      .mockImplementation(() => pending);
+    let started = false;
+    const initializing = configure({}).then(() => {
+      started = true;
+    });
+    await sleep(50);
+    const startedBeforeSubscription = started;
+    release();
+    await initializing;
+    subscribe.mockRestore();
+
+    expect(startedBeforeSubscription).toBe(true);
+  });
+
   it("should disconnect when an invalidation is published", async () => {
     const { document, user } = await buildPrivateCollection();
     const connection = buildConnection(user);

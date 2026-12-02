@@ -22,6 +22,7 @@ import {
 import { subtractDate } from "@shared/utils/date";
 import slugify from "@server/utils/slugify";
 import { Day } from "@shared/utils/time";
+import { assertRequestProjectionBudget } from "@server/collaboration/journal/requestProjection";
 import documentCreator, {
   authorizeDocumentCreate,
   authorizeDocumentPublish,
@@ -1417,7 +1418,8 @@ router.post(
 
     let document = await Document.findByPk(id, {
       userId: user.id,
-      includeState: true,
+      includeState: input.text === undefined,
+      includeContent: input.text === undefined,
       paranoid: !updatingDeprecatedReason,
       transaction,
     });
@@ -1427,6 +1429,17 @@ router.post(
       updatingDeprecatedReason ? "updateDeprecatedReason" : "update",
       document
     );
+
+    if (input.text !== undefined) {
+      await assertRequestProjectionBudget(document.id, transaction);
+      document = await Document.findByPk(document.id, {
+        userId: user.id,
+        includeState: true,
+        rejectOnEmpty: true,
+        transaction,
+      });
+      authorize(user, "update", document);
+    }
 
     if (!updatingDeprecatedReason && input.deprecatedReason !== undefined) {
       authorize(user, "updateDeprecatedReason", document);

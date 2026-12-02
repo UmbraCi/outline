@@ -263,14 +263,22 @@ class Revision extends ParanoidModel<
    * @param ctx context to use for DB operations
    * @param document The document to create from
    * @param collaboratorIds Optional array of user IDs who authored this revision
+   * @param createdAt Optional timestamp to preserve the order of serialized revisions.
    * @returns A Promise that resolves when saved
    */
   static createFromDocument(
     ctx: Context,
     document: Document,
-    collaboratorIds?: string[]
+    collaboratorIds?: string[],
+
+    createdAt?: Date
   ) {
     const revision = this.buildFromDocument(document);
+
+    if (createdAt) {
+      revision.setDataValue("createdAt", createdAt);
+    }
+
     const authType = ctx.auth?.type;
     revision.sourceMetadata = authType ? { authType } : null;
 

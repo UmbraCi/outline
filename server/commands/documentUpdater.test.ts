@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as Y from "yjs";
-import { yDocToProsemirrorJSON } from "y-prosemirror";
+import { yXmlFragmentToProseMirrorRootNode } from "y-prosemirror";
 import {
   TextEditMode,
   MentionType,
@@ -8,6 +8,10 @@ import {
   type ProsemirrorMark,
 } from "@shared/types";
 import { APIUpdateExtension } from "@server/collaboration/APIUpdateExtension";
+import {
+  applyJournal,
+  readJournal,
+} from "@server/collaboration/journal/journal";
 import { Document, Event } from "@server/models";
 import { parser, schema } from "@server/editor";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
@@ -70,7 +74,12 @@ describe("documentUpdater", () => {
       }
       const ydoc = new Y.Doc();
       Y.applyUpdate(ydoc, document.state);
-      expect(yDocToProsemirrorJSON(ydoc, "default")).toEqual(document.content);
+      expect(
+        yXmlFragmentToProseMirrorRootNode(
+          ydoc.getXmlFragment("default"),
+          schema
+        ).toJSON()
+      ).toEqual(document.content);
     }
   );
 
@@ -148,11 +157,7 @@ describe("documentUpdater", () => {
     expect(document.lastModifiedById).not.toEqual(user.id);
   });
 
-  it("should notify collaboration server when text changes", async () => {
-    const notifyUpdateSpy = vi
-      .spyOn(APIUpdateExtension, "notifyUpdate")
-      .mockResolvedValue(undefined);
-
+  it("should commit changed text to the journal", async () => {
     const user = await buildUser();
     let document = await buildDocument({
       teamId: user.teamId,
@@ -164,6 +169,7 @@ describe("documentUpdater", () => {
     document.state = Buffer.from(Y.encodeStateAsUpdate(ydoc));
     await document.save();
 
+    const notify = vi.spyOn(APIUpdateExtension, "notifyUpdate");
     document = await withContext(user, (ctx) =>
       documentUpdater(ctx, {
         text: "Changed content",
@@ -171,15 +177,24 @@ describe("documentUpdater", () => {
       })
     );
 
-    expect(notifyUpdateSpy).toHaveBeenCalledWith(document.id, user.id);
-    notifyUpdateSpy.mockRestore();
+    const cut = await readJournal(document.id, "0");
+    expect(cut.head).toBe("1");
+    expect(cut.checkpoint).toBe(cut.head);
+    expect(DocumentHelper.toPlainText(await document.reload())).toContain(
+      "Changed content"
+    );
+    expect(cut.entries).toHaveLength(1);
+    applyJournal(ydoc, cut);
+    expect(
+      yXmlFragmentToProseMirrorRootNode(ydoc.getXmlFragment("default"), schema)
+        .textContent
+    ).toBe("Changed content");
+    ydoc.destroy();
+    expect(notify).toHaveBeenCalledWith(document.id, user.id);
+    notify.mockRestore();
   });
 
-  it("should not notify collaboration server when only title changes", async () => {
-    const notifyUpdateSpy = vi
-      .spyOn(APIUpdateExtension, "notifyUpdate")
-      .mockResolvedValue(undefined);
-
+  it("should persist a title change without advancing the journal", async () => {
     const user = await buildUser();
     let document = await buildDocument({
       teamId: user.teamId,
@@ -192,8 +207,8 @@ describe("documentUpdater", () => {
       })
     );
 
-    expect(notifyUpdateSpy).not.toHaveBeenCalled();
-    notifyUpdateSpy.mockRestore();
+    expect((await document.reload()).title).toBe("New Title");
+    expect((await readJournal(document.id, "0")).head).toBe("0");
   });
 
   it("should keep the loaded collection when the title changes", async () => {

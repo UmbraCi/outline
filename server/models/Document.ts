@@ -427,10 +427,6 @@ class Document extends ArchivableModel<
    * The content of the document as YJS collaborative state, this column can be quite large and
    * should only be selected from the DB when the `content` snapshot cannot be used.
    */
-  @SimpleLength({
-    max: DocumentValidation.maxStateLength,
-    msg: `Document collaborative state is too large, you must create a new document`,
-  })
   @Column(DataType.BLOB)
   @SkipChangeset
   state?: Uint8Array | null;

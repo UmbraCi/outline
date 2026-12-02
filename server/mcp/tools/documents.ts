@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { PersonalCollectionId } from "@shared/constants";
 import type { McpServer, CallToolResult } from "@modelcontextprotocol/server";
+import { assertRequestProjectionBudget } from "@server/collaboration/journal/requestProjection";
 import documentCreator, {
   authorizeDocumentCreate,
   authorizeDocumentPublish,
@@ -774,9 +775,11 @@ export function documentTools(server: McpServer, scopes: string[]) {
             ctx.transaction = transaction;
             ctx.transaction = transaction;
 
-            const document = await Document.findByPk(input.id, {
+            let document = await Document.findByPk(input.id, {
               userId: user.id,
-              includeState: true,
+              includeState: input.text === undefined || input.publish === false,
+              includeContent:
+                input.text === undefined || input.publish === false,
               rejectOnEmpty: true,
               transaction,
             });
@@ -790,6 +793,16 @@ export function documentTools(server: McpServer, scopes: string[]) {
             }
 
             authorize(user, "update", document);
+            if (input.text !== undefined) {
+              await assertRequestProjectionBudget(document.id, transaction);
+              document = await Document.findByPk(document.id, {
+                userId: user.id,
+                includeState: true,
+                rejectOnEmpty: true,
+                transaction,
+              });
+              authorize(user, "update", document);
+            }
             if (input.ownerIds) {
               authorize(user, "manageOwners", document);
             }

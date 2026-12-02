@@ -1,7 +1,13 @@
 import {
   HocuspocusProvider,
   type HocuspocusProviderConfiguration,
+  type OutgoingMessageArguments,
 } from "@hocuspocus/provider";
+import { toUint8Array } from "lib0/encoding";
+import { DocumentValidation } from "@shared/validations";
+import { durableSyncParameter } from "@shared/collaboration/durableSync";
+import { maxSyncUpdateBytes } from "~/utils/multiplayer/durable/splitSyncUpdate";
+import { DurableSyncReceipts } from "~/utils/multiplayer/durable/DurableSyncReceipts";
 import { Second } from "@shared/utils/time";
 import Logger from "~/utils/Logger";
 import type { IndexeddbPersistence } from "./IndexeddbPersistence";
@@ -16,6 +22,8 @@ export type CollaborationProviderConfiguration =
   HocuspocusProviderConfiguration & {
     /** Local persistence for the same document, if available. */
     localProvider?: LocalProvider;
+
+    durableSync?: boolean;
   };
 
 /** The state of the connection to the collaboration server. */
@@ -51,8 +59,35 @@ export interface SyncStateEvent {
  */
 export class CollaborationProvider extends HocuspocusProvider {
   constructor(configuration: CollaborationProviderConfiguration) {
-    const { localProvider, ...rest } = configuration;
-    super(rest);
+    const { localProvider, durableSync, ...rest } = configuration;
+    super(
+      durableSync
+        ? {
+            ...rest,
+            parameters: { ...rest.parameters, [durableSyncParameter]: "1" },
+          }
+        : rest
+    );
+    if (durableSync) {
+      const receipts = new DurableSyncReceipts();
+      this.receipts = receipts;
+      this.on(
+        "outgoingMessage",
+        ({ message }: { message: { toUint8Array: () => Uint8Array } }) => {
+          receipts.sentFrame(message.toUint8Array());
+          this.updateSyncState();
+        }
+      );
+      this.on("stateless", ({ payload }: { payload: string }) => {
+        receipts.received(payload);
+        receipts.requestVectorIfDirty(() => this.forceSync());
+        this.updateSyncState();
+      });
+      this.on("close", () => {
+        receipts.reconnect();
+        this.updateSyncState();
+      });
+    }
     this.localProvider = localProvider;
     this.localPersistence = !!localProvider && !localProvider.stopped;
     this.stopLocalProviderListener = localProvider?.onStop(() =>
@@ -74,7 +109,75 @@ export class CollaborationProvider extends HocuspocusProvider {
     return this.localPersistence;
   }
 
+  /**
+   * Tracks the native handshake reply, whose bytes are provided in the encoder
+   * rather than on the outgoing message object emitted by the provider.
+   *
+   * @param Message the native provider message constructor.
+   * @param args the arguments for encoding the message.
+   * @param broadcast whether the provider should notify other browser tabs.
+   */
+  send(
+    Message: Parameters<HocuspocusProvider["send"]>[0],
+    args: Partial<OutgoingMessageArguments>,
+    broadcast?: boolean
+  ) {
+    const receipts = this.receipts;
+    if (receipts && this.webSocket?.readyState === 1) {
+      // Coalesce edits only during replay or its follow-up handshake.
+      if (
+        args.update &&
+        (receipts.deferLiveEdits || args.update.byteLength > maxSyncUpdateBytes)
+      ) {
+        receipts.edited();
+        receipts.requestVectorIfDirty(() => this.forceSync());
+        this.updateSyncState();
+        return;
+      }
+      if (args.encoder) {
+        const frame = toUint8Array(args.encoder);
+        if (frame.byteLength > DocumentValidation.maxStateLength) {
+          if (
+            !receipts.sendLargeHandshake(frame, (encoder) =>
+              super.send(Message, { encoder })
+            )
+          ) {
+            this.requiresDraftRecovery = true;
+            this.disconnect();
+            this.emit("draftRecovery");
+          }
+          this.updateSyncState();
+          return;
+        }
+        receipts.sentFrame(frame);
+        this.updateSyncState();
+      }
+    }
+    super.send(Message, args, broadcast);
+  }
+
+  /** Whether an indivisible value requires recovery from the local editor. */
+  requiresDraftRecovery = false;
+
+  /** Stops automatic retries for a draft which cannot fit the protocol. */
+  async connect() {
+    if (this.requiresDraftRecovery) {
+      return;
+    }
+    return super.connect();
+  }
+
+  /** Durable receipts and updates must come from the authenticated socket. */
+  subscribeToBroadcastChannel() {
+    if (!this.configuration.parameters[durableSyncParameter]) {
+      super.subscribeToBroadcastChannel();
+    }
+  }
+
   onMessage(event: Parameters<HocuspocusProvider["onMessage"]>[0]) {
+    if (this.receipts && !Object.is(event.target, this.webSocket)) {
+      return;
+    }
     super.onMessage(event);
     this.updateSyncState();
   }
@@ -99,6 +202,8 @@ export class CollaborationProvider extends HocuspocusProvider {
     super.destroy();
   }
 
+  private receipts?: DurableSyncReceipts;
+
   private localProvider?: LocalProvider;
 
   private localPersistence: boolean;
@@ -120,6 +225,11 @@ export class CollaborationProvider extends HocuspocusProvider {
   private unsyncedTimeout?: ReturnType<typeof setTimeout>;
 
   private handleDocumentUpdate = (_update: Uint8Array, origin: unknown) => {
+    // Native outgoing messages are emitted from an earlier Y.Doc listener.
+    // Only mark an edit separately when it could not be sent.
+    if (this.receipts && origin !== this && this.webSocket?.readyState !== 1) {
+      this.receipts.edited();
+    }
     if (origin !== this && origin !== this.localProvider) {
       this.editedSinceSync = true;
     }
@@ -146,6 +256,10 @@ export class CollaborationProvider extends HocuspocusProvider {
   // update back. Otherwise fall back to whether an edit was made since the
   // last confirmed sync.
   private updateSyncState = () => {
+    if (this.receipts) {
+      this.emitSyncState(this.receipts.pending);
+      return;
+    }
     if (this.synced && !this.hasUnsyncedChanges) {
       this.editedSinceSync = false;
     }

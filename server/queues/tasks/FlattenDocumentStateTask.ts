@@ -1,4 +1,3 @@
-import documentStateFlattener from "@server/commands/documentStateFlattener";
 import { BaseTask } from "./base/BaseTask";
 
 interface Props {
@@ -9,14 +8,10 @@ interface Props {
 }
 
 /**
- * Flattens the collaborative state of a document after its last collaboration
- * session closes. See documentStateFlattener. One job is queued per document,
- * it checks the conditions at the time it runs.
+ * Drains flattening jobs queued before the journal replaced snapshots.
  */
 export default class FlattenDocumentStateTask extends BaseTask<Props> {
-  public async perform({ documentId, actorId }: Props) {
-    await documentStateFlattener({ documentId, actorId, since: new Date() });
-  }
+  public async perform() {}
 
   protected jobId({ documentId }: Props) {
     return `flatten-document-state:${documentId}`;

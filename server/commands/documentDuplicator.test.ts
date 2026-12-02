@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
+import * as Y from "yjs";
 import { MentionType } from "@shared/types";
+import {
+  appendLockedUpdate,
+  claimJournal,
+  lockJournal,
+} from "@server/collaboration/journal/journal";
 import { createContext } from "@server/context";
 import env from "@server/env";
+import { parser } from "@server/editor";
 import { Document } from "@server/models";
+import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import { sequelize } from "@server/storage/database";
 import {
   buildCollection,
@@ -15,6 +23,54 @@ import { generateUrlId } from "@server/utils/url";
 import documentDuplicator from "./documentDuplicator";
 
 describe("documentDuplicator", () => {
+  it("copies committed collaboration updates before projection", async () => {
+    const user = await buildUser();
+    const original = await buildDocument({
+      userId: user.id,
+      teamId: user.teamId,
+      content: parser.parse("baseline").toJSON(),
+    });
+    const state = DocumentHelper.toState(original);
+    await original.update({ state }, { hooks: false, silent: true });
+    const live = new Y.Doc();
+    Y.applyUpdate(live, state);
+    const text = live.getXmlFragment("default").get(0);
+    if (!(text instanceof Y.XmlElement)) {
+      throw new Error("Expected a paragraph");
+    }
+    const content = text.get(0);
+    if (!(content instanceof Y.XmlText)) {
+      throw new Error("Expected text");
+    }
+    content.insert(content.length, " committed");
+    await sequelize.transaction(async (transaction) => {
+      await lockJournal(original.id, transaction);
+      await claimJournal(original.id, transaction);
+      await appendLockedUpdate(
+        {
+          id: original.id,
+          generation: original.stateGeneration,
+          bytes: Y.encodeStateAsUpdate(
+            live,
+            Y.encodeStateVectorFromUpdate(state)
+          ),
+          actorId: user.id,
+          editorVersion: null,
+        },
+        transaction
+      );
+    });
+    live.destroy();
+
+    const [copy] = await withContext(user, (ctx) =>
+      documentDuplicator(ctx, {
+        document: original,
+        collection: original.collection,
+      })
+    );
+    expect(DocumentHelper.toPlainText(copy)).toContain("baseline committed");
+  });
+
   it("should duplicate existing document", async () => {
     const user = await buildUser();
     const original = await buildDocument({

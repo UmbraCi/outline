@@ -10,6 +10,9 @@ import { getConnectionName } from "./utils";
 type RedisAdapterOptions = RedisOptions & {
   /** Suffix to append to the connection name that will be displayed in Redis */
   connectionNameSuffix?: string;
+
+  /** Whether prolonged Redis unavailability should shut down the process. */
+  exitOnUnavailable?: boolean;
 };
 
 const defaultOptions: RedisOptions = {
@@ -43,7 +46,11 @@ const defaultOptions: RedisOptions = {
 export default class RedisAdapter extends Redis {
   constructor(
     url: string | undefined,
-    { connectionNameSuffix, ...options }: RedisAdapterOptions = {}
+    {
+      connectionNameSuffix,
+      exitOnUnavailable = true,
+      ...options
+    }: RedisAdapterOptions = {}
   ) {
     const connectionName = getConnectionName(connectionNameSuffix);
 
@@ -86,7 +93,7 @@ export default class RedisAdapter extends Redis {
     let unavailableTimeout: NodeJS.Timeout | undefined;
 
     const startUnavailableTimeout = () => {
-      if (unavailableTimeout) {
+      if (!exitOnUnavailable || unavailableTimeout) {
         return;
       }
 
@@ -285,6 +292,7 @@ export default class RedisAdapter extends Redis {
       this.collabClient ||
       (this.collabClient = new this(env.REDIS_COLLABORATION_URL, {
         connectionNameSuffix: "collab",
+        exitOnUnavailable: false,
       }))
     );
   }
@@ -300,6 +308,7 @@ export default class RedisAdapter extends Redis {
         {
           maxRetriesPerRequest: null,
           connectionNameSuffix: "collab-subscriber",
+          exitOnUnavailable: !env.REDIS_COLLABORATION_URL,
         }
       ))
     );

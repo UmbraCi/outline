@@ -157,16 +157,18 @@ export default class AuthenticationExtension implements Extension {
     }
     this.subscribed = true;
 
-    try {
-      const subscriber = RedisAdapter.collaborationSubscriber;
-      await subscriber.subscribe(CHANNEL);
-      subscriber.on("message", this.handleMessage);
-
-      Logger.debug("multiplayer", `Subscribed to ${CHANNEL}`);
-    } catch (error) {
-      Logger.error("Failed to subscribe to access changes", toError(error));
-      this.subscribed = false;
-    }
+    const subscriber = RedisAdapter.collaborationSubscriber;
+    subscriber.on("message", this.handleMessage);
+    void subscriber
+      .subscribe(CHANNEL)
+      .then(() => {
+        Logger.debug("multiplayer", `Subscribed to ${CHANNEL}`);
+      })
+      .catch((error) => {
+        subscriber.off("message", this.handleMessage);
+        Logger.error("Failed to subscribe to access changes", toError(error));
+        this.subscribed = false;
+      });
   }
 
   async onDestroy(_data: onDestroyPayload) {
@@ -176,7 +178,12 @@ export default class AuthenticationExtension implements Extension {
     if (this.subscribed) {
       const subscriber = RedisAdapter.collaborationSubscriber;
       subscriber.off("message", this.handleMessage);
-      await subscriber.unsubscribe(CHANNEL);
+      void subscriber.unsubscribe(CHANNEL).catch((error) => {
+        Logger.warn(
+          "Failed to unsubscribe from access changes",
+          toError(error)
+        );
+      });
       this.subscribed = false;
     }
 

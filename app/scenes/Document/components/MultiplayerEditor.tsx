@@ -29,6 +29,7 @@ import type { Editor as SharedEditor } from "~/editor";
 import MultiplayerExtension from "~/editor/extensions/Multiplayer";
 import { MultiplayerUndo } from "~/editor/extensions/MultiplayerUndo";
 import env from "~/env";
+import { DraftRecovery } from "~/utils/multiplayer/durable/DraftRecovery";
 import useCurrentUser from "~/hooks/useCurrentUser";
 import useIdle from "~/hooks/useIdle";
 import usePageVisibility from "~/hooks/usePageVisibility";
@@ -92,9 +93,10 @@ function CollaborativeEditor({
   const { t } = useTranslation();
   const currentUser = useCurrentUser();
   const retryCount = useRef(0);
-  const { presence, auth, ui, documents } = useStores();
+  const { presence, auth, ui, documents, policies } = useStores();
   const documentContext = useDocumentContext();
   const [editorVersionBehind, setEditorVersionBehind] = useState(false);
+  const [recoverDraft, setRecoverDraft] = useState(false);
   const [isResetting, setResetting] = useState(false);
   const [showCursorNames, setShowCursorNames] = useState(false);
   const [remoteProvider, setRemoteProvider] = useState<CollaborationProvider>();
@@ -134,7 +136,11 @@ function CollaborativeEditor({
       document: ydoc,
       token,
       localProvider,
+      durableSync: true,
+      broadcast: false,
     });
+
+    provider.on("draftRecovery", () => setRecoverDraft(true));
 
     const syncScrollPosition = throttle(() => {
       provider.setAwarenessField(
@@ -343,16 +349,8 @@ function CollaborativeEditor({
     onReset,
   ]);
 
-  // Remove the local state of earlier generations, it can not be used again.
-  useEffect(() => {
-    if (typeof indexedDB === "undefined") {
-      return;
-    }
-
-    for (let generation = 0; generation < stateGeneration; generation++) {
-      indexedDB.deleteDatabase(buildDocumentName(documentId, generation));
-    }
-  }, [documentId, stateGeneration]);
+  // Keep older IndexedDB generations for recovery of offline edits. The room
+  // name still prevents a prior generation from connecting to the current one.
 
   const user = useMemo(
     () => ({
@@ -445,6 +443,16 @@ function CollaborativeEditor({
 
   return (
     <>
+      {recoverDraft && (
+        <DraftRecovery
+          doc={ydoc}
+          id={documentId}
+          canDownload={async () => {
+            await documents.fetch(documentId, { force: true });
+            return !!policies.abilities(documentId).download;
+          }}
+        />
+      )}
       {showCache && (
         <Editor
           editorStyle={props.editorStyle}
@@ -460,7 +468,9 @@ function CollaborativeEditor({
       )}
       <Editor
         {...props}
-        readOnly={props.readOnly || editorVersionBehind || isResetting}
+        readOnly={
+          props.readOnly || editorVersionBehind || isResetting || recoverDraft
+        }
         value={undefined}
         defaultValue={undefined}
         extensions={extensions}

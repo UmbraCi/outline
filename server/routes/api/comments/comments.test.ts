@@ -6,6 +6,13 @@ import { CommentStatusFilter } from "@shared/types";
 import { ProsemirrorHelper as SharedProsemirrorHelper } from "@shared/utils/ProsemirrorHelper";
 import documentCollaborativeUpdater from "@server/commands/documentCollaborativeUpdater";
 import { schema } from "@server/editor";
+import {
+  appendLockedUpdate,
+  claimJournal,
+  lockJournal,
+  readJournal,
+} from "@server/collaboration/journal/journal";
+import { sequelize } from "@server/storage/database";
 import { Comment, Document, Reaction } from "@server/models";
 import { DocumentHelper } from "@server/models/helpers/DocumentHelper";
 import {
@@ -843,6 +850,183 @@ describe("#comments.create", () => {
       SharedProsemirrorHelper.getNodeHash(
         Node.fromJSON(schema, documentContent).child(1).child(0)
       );
+
+    it.each(["projected text", "new text", "node"])(
+      "persists a %s anchor together with committed collaboration changes",
+      async (kind) => {
+        const user = await buildUser();
+        const document = await buildAnchorableDocument({
+          userId: user.id,
+          teamId: user.teamId,
+        });
+        const state = DocumentHelper.toState(document);
+        const live = new Y.Doc();
+        try {
+          Y.applyUpdate(live, state);
+          const paragraph = live.getXmlFragment("default").get(0);
+          if (!(paragraph instanceof Y.XmlElement)) {
+            throw new Error("Expected a paragraph");
+          }
+          const text = paragraph.get(0);
+          if (!(text instanceof Y.XmlText)) {
+            throw new Error("Expected text");
+          }
+          text.insert(text.length, " newly committed");
+          const update = Y.encodeStateAsUpdate(
+            live,
+            Y.encodeStateVectorFromUpdate(state)
+          );
+          await sequelize.transaction(async (transaction) => {
+            await lockJournal(document.id, transaction);
+            await claimJournal(document.id, transaction);
+            await appendLockedUpdate(
+              {
+                id: document.id,
+                generation: document.stateGeneration,
+                bytes: update,
+                actorId: user.id,
+                editorVersion: null,
+              },
+              transaction
+            );
+          });
+
+          const response = await server.post("/api/comments.create", user, {
+            body: {
+              documentId: document.id,
+              text: "Journal anchor",
+              ...(kind === "node"
+                ? { anchorNodeId: imageNodeId() }
+                : {
+                    anchorText:
+                      kind === "new text" ? "newly committed" : "brown fox",
+                  }),
+            },
+          });
+          expect(response.status).toBe(200);
+          const { data } = await response.json();
+          const persisted = await Document.findByPk(document.id, {
+            includeState: true,
+            rejectOnEmpty: true,
+          });
+          const projected = DocumentHelper.toProsemirror(persisted);
+          expect(projected.textContent).toContain("newly committed");
+          expect(SharedProsemirrorHelper.getComments(projected)).toEqual([
+            expect.objectContaining({ id: data.id }),
+          ]);
+          expect((await Comment.findByPk(data.id))?.documentId).toBe(
+            document.id
+          );
+
+          const cut = await readJournal(document.id, "-1");
+          expect(cut.head).toBe("2");
+          expect(cut.checkpoint).toBe(cut.head);
+          expect(cut.generation).toBe(document.stateGeneration);
+
+          if (kind === "new text") {
+            const vector = Y.encodeStateVector(live);
+            text.insert(text.length, " before failed comment");
+            await sequelize.transaction(async (transaction) => {
+              await lockJournal(document.id, transaction);
+              await appendLockedUpdate(
+                {
+                  id: document.id,
+                  generation: cut.generation,
+                  bytes: Y.encodeStateAsUpdate(live, vector),
+                  actorId: user.id,
+                  editorVersion: null,
+                },
+                transaction
+              );
+            });
+            const beforeFailure = await readJournal(document.id, "-1");
+            const duplicate = await server.post("/api/comments.create", user, {
+              body: {
+                id: data.id,
+                documentId: document.id,
+                text: "Duplicate comment id",
+                anchorText: "before failed comment",
+              },
+            });
+            expect(duplicate.status).toBeGreaterThanOrEqual(400);
+            expect(await readJournal(document.id, "-1")).toEqual(beforeFailure);
+            expect(
+              (
+                await Comment.findByPk(data.id, { rejectOnEmpty: true })
+              ).toMarkdown()
+            ).toBe("Journal anchor");
+          }
+        } finally {
+          live.destroy();
+        }
+      }
+    );
+
+    it.each(["documents.update", "comments.create"])(
+      "rejects a known journal backlog before %s waits for the document lock",
+      async (route) => {
+        const user = await buildUser();
+        const document = await buildAnchorableDocument({
+          userId: user.id,
+          teamId: user.teamId,
+        });
+        const state = DocumentHelper.toState(document);
+        await document.update({ state }, { hooks: false, silent: true });
+        const live = new Y.Doc();
+        Y.applyUpdate(live, state);
+        const paragraph = live.getXmlFragment("default").get(0);
+        if (!(paragraph instanceof Y.XmlElement)) {
+          throw new Error("Expected a paragraph");
+        }
+        const text = paragraph.get(0);
+        if (!(text instanceof Y.XmlText)) {
+          throw new Error("Expected text");
+        }
+        await sequelize.transaction(async (transaction) => {
+          await lockJournal(document.id, transaction);
+          await claimJournal(document.id, transaction);
+          for (let index = 0; index < 32; index++) {
+            const vector = Y.encodeStateVector(live);
+            text.insert(text.length, "x");
+            await appendLockedUpdate(
+              {
+                id: document.id,
+                generation: document.stateGeneration,
+                bytes: Y.encodeStateAsUpdate(live, vector),
+                actorId: user.id,
+                editorVersion: null,
+              },
+              transaction
+            );
+          }
+        });
+        live.destroy();
+
+        const blocker = await sequelize.transaction();
+        await lockJournal(document.id, blocker);
+        let status: number | undefined;
+        const request = server
+          .post(`/api/${route}`, user, {
+            body:
+              route === "documents.update"
+                ? { id: document.id, text: "updated" }
+                : {
+                    documentId: document.id,
+                    text: "comment",
+                    anchorText: "fox",
+                  },
+          })
+          .then((response) => {
+            status = response.status;
+          });
+        try {
+          await vi.waitFor(() => expect(status).toBe(503), { timeout: 3000 });
+        } finally {
+          await blocker.rollback();
+          await request;
+        }
+      }
+    );
 
     it("should create a comment anchored to a node", async () => {
       const team = await buildTeam();
