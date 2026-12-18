@@ -1,5 +1,6 @@
 import path from "node:path";
 import mammoth from "mammoth";
+import env from "@server/env";
 import { FileImportError } from "@server/errors";
 import { traceFunction } from "@server/logging/tracing";
 import ZipHelper from "@server/utils/ZipHelper";
@@ -9,11 +10,18 @@ import { BaseConverter } from "./BaseConverter";
 const DOCX_MAX_ENTRIES = 5000;
 
 /**
- * Maximum number of bytes that the parts may grow by when uncompressed. Mammoth
+ * Maximum number of bytes that parts may grow by when uncompressed. Mammoth
  * holds a parsed tree of each XML part, which needs many times its size in
- * memory. Media is already compressed and grows by almost nothing.
+ * memory. Media is read for image conversion and remains subject to this
+ * expansion limit.
  */
 const DOCX_MAX_EXPANSION = 10 * 1024 * 1024;
+
+/** Media parts are required to convert embedded images to data URIs. */
+const DOCX_MEDIA_PATH_PREFIX = "word/media/";
+
+/** XML and relationship parts are subject to the absolute uncompressed limit. */
+const DOCX_READABLE_PART_EXTENSIONS = [".xml", ".rels"];
 
 /** An opened archive that mammoth reads parts from. */
 interface DocxArchive {
@@ -54,10 +62,11 @@ export class DocxConverter extends BaseConverter {
   }
 
   /**
-   * Decompress each part into memory. The archive is read here rather than by
-   * mammoth, as mammoth does not limit or check the uncompressed sizes. All
-   * parts are counted, as mammoth finds them through relationships rather than
-   * by name.
+   * Decompress parts needed by mammoth into memory. The archive is read here
+   * rather than by mammoth, as mammoth does not limit or check the
+   * uncompressed sizes. XML and relationship parts have an absolute byte
+   * budget in addition to the expansion limit; binary parts not used by
+   * mammoth are skipped.
    *
    * @param buffer The docx file content.
    * @returns The uncompressed parts, keyed by normalized path.
@@ -68,7 +77,9 @@ export class DocxConverter extends BaseConverter {
     const parts = new Map<string, Buffer>();
     let expansion = 0;
     let totalSize = 0;
+    let uncompressedSize = 0;
     let tooLarge = false;
+    const maxUncompressedSize = env.DOCX_IMPORT_MAX_XML_BYTES;
 
     try {
       await ZipHelper.walk(
@@ -78,11 +89,25 @@ export class DocxConverter extends BaseConverter {
             return;
           }
 
-          const remaining = DOCX_MAX_EXPANSION - expansion;
+          const fileName = path.posix.normalize(entry.fileName);
+          const lowerCaseFileName = fileName.toLowerCase();
+          const isXmlPart = DOCX_READABLE_PART_EXTENSIONS.some((extension) =>
+            lowerCaseFileName.endsWith(extension)
+          );
+          const isMediaPart =
+            !isXmlPart && lowerCaseFileName.startsWith(DOCX_MEDIA_PATH_PREFIX);
+          if (!isXmlPart && !isMediaPart) {
+            return;
+          }
+
+          const remainingExpansion = DOCX_MAX_EXPANSION - expansion;
+          const remainingUncompressed = maxUncompressedSize - uncompressedSize;
 
           // Entries can share stored data, so also bound the total bytes read.
           if (
-            entry.uncompressedSize - entry.compressedSize > remaining ||
+            (isXmlPart && entry.uncompressedSize > remainingUncompressed) ||
+            entry.uncompressedSize - entry.compressedSize >
+              remainingExpansion ||
             totalSize + entry.uncompressedSize >
               buffer.length + DOCX_MAX_EXPANSION
           ) {
@@ -93,10 +118,20 @@ export class DocxConverter extends BaseConverter {
           }
 
           // The read limit also covers entries whose declared size is wrong.
-          const data = await entry.readBuffer(entry.compressedSize + remaining);
+          const data = await entry.readBuffer(
+            isXmlPart
+              ? Math.min(
+                  entry.compressedSize + remainingExpansion,
+                  remainingUncompressed
+                )
+              : entry.compressedSize + remainingExpansion
+          );
           expansion += Math.max(0, data.length - entry.compressedSize);
           totalSize += data.length;
-          parts.set(path.posix.normalize(entry.fileName), data);
+          if (isXmlPart) {
+            uncompressedSize += data.length;
+          }
+          parts.set(fileName, data);
         },
         { maxEntries: DOCX_MAX_ENTRIES }
       );

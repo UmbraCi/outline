@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "fs-extra";
+import env from "@server/env";
 import { buildZip } from "@server/test/support";
 import { DocumentConverter } from "./DocumentConverter";
 
@@ -205,6 +206,50 @@ John,25`;
         );
 
         expect(result.text.length).toBeGreaterThan(0);
+      });
+
+      it("should reject XML parts that exceed the absolute uncompressed limit", async () => {
+        const previousLimit = env.DOCX_IMPORT_MAX_XML_BYTES;
+        env.DOCX_IMPORT_MAX_XML_BYTES = 1024;
+
+        try {
+          const docx = await buildZip({
+            "word/document.xml": "a".repeat(768),
+            "word/styles.xml": "a".repeat(768),
+          });
+
+          await expect(
+            DocumentConverter.convert(
+              docx,
+              "test.docx",
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            )
+          ).rejects.toMatchObject({
+            id: "import_error",
+            message:
+              "The Word document is too large to import when uncompressed",
+          });
+        } finally {
+          env.DOCX_IMPORT_MAX_XML_BYTES = previousLimit;
+        }
+      });
+
+      it("should skip binary parts outside media instead of reading them", async () => {
+        const docx = await buildZip({
+          "word/document.xml": `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p></w:body>
+</w:document>`,
+          "word/embeddings/object1.bin": "a".repeat(11 * 1024 * 1024),
+        });
+
+        const result = await DocumentConverter.convert(
+          docx,
+          "test.docx",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+
+        expect(result.text).toContain("Hello");
       });
 
       it("should reject a Word document that is too large when uncompressed", async () => {

@@ -795,6 +795,16 @@ export class Environment {
     this.toOptionalNumber(environment.FILE_STORAGE_IMPORT_TIMEOUT) ?? 60000;
 
   /**
+   * Maximum uncompressed bytes of XML and relationship parts read during DOCX
+   * conversion.
+   */
+  @IsNumber()
+  @Min(1)
+  public DOCX_IMPORT_MAX_XML_BYTES =
+    this.toOptionalNumber(environment.DOCX_IMPORT_MAX_XML_BYTES) ??
+    32 * 1024 * 1024;
+
+  /**
    * Set max allowed upload size for imports at workspace level.
    */
   @IsNumber()
